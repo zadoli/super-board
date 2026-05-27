@@ -391,6 +391,52 @@ The dispatcher MUST also:
 
 The three locks (assignee, in-flight file, lane PID) are defense in depth: any one of them alone has a race window; together they make a duplicate dispatch effectively impossible.
 
+## Rate-limit pause (Claude Pro 5-hour quota)
+
+### How it works
+
+Workers are spawned with `--output-format stream-json --verbose`. Every API call they make emits a `rate_limit_event` line to their JSONL log at `.claude/super-board/worker-logs/issue-<N>.jsonl`. The dispatcher reads these events on every tick (both cheap and expensive paths) via `check_worker_rate_limit()`.
+
+`RateLimitStatus` values the dispatcher reacts to:
+
+| Status | Meaning | Dispatcher action |
+|---|---|---|
+| `allowed` | Normal — quota < ~90% | Continue dispatching |
+| `allowed_warning` | Approaching limit — quota ≈ 90% | Trigger `pause_for_rate_limit` |
+| `rejected` | Limit reached | Trigger `pause_for_rate_limit` |
+
+The `utilization` field (0.0–1.0) is logged for visibility but the threshold is the status value — no additional numeric check needed.
+
+### What `pause_for_rate_limit` does
+
+1. **Writes a signal file** — `.claude/super-board/rate-limit-pause.json`:
+   ```json
+   {
+     "status": "allowed_warning",
+     "resetsAt": 1779893400,
+     "resetsHuman": "2026-05-27 16:50:00",
+     "utilization": "0.91",
+     "configSlug": "my-config",
+     "detectedAt": 1779890000
+   }
+   ```
+2. **Posts a pause comment** on every in-flight issue (explains the reason + resume time).
+3. **Releases assignee mutexes** on each claimed issue.
+4. **Kills all worker PIDs** (SIGTERM → 1s → SIGKILL). Does NOT call `super-board-stop.sh` — that script would kill the dispatcher itself before the next step can run.
+5. **Spawns a schedule-resume agent** — a minimal `claude -p` session whose only job is to call `/schedule` and create a one-time task that runs `super-board run <slug>` at `resetsAt + ~60s`. Log: `.claude/super-board/schedule-resume.log`.
+6. **Dispatcher exits cleanly** (exit 0).
+
+### Orchestrator behavior when signal file exists
+
+When `/super-board run` is invoked and `.claude/super-board/rate-limit-pause.json` exists, check `resetsAt`:
+
+| Condition | Action |
+|---|---|
+| `resetsAt > now` | Tell user: "Run was paused at `<resetsHuman>` due to rate limits (`<pct>%`). A scheduled task was created to resume automatically. To resume now, delete the signal file and run again." Do NOT spawn the dispatcher. |
+| `resetsAt ≤ now` | The quota window has reset. Delete the signal file and proceed with a normal run. |
+
+The orchestrator should also check `.claude/super-board/schedule-resume.log` and show its content so the user can confirm whether the scheduled task was created successfully.
+
 ## Halt gates
 
 | Gate | Action |

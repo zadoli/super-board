@@ -46,11 +46,17 @@ BLOCK_ALERT_PCT=$(jq -r '.block_rate_alert_pct // 30' "$CONFIG_PATH")
 TICK_SECONDS=$(jq -r '.tick_seconds // 120' "$CONFIG_PATH")
 MAX_WORKERS=$(jq -r '.max_workers // 3' "$CONFIG_PATH")
 BOT_LOGIN=$(jq -r '.notifications.bot_identity // .bot_identity // ""' "$CONFIG_PATH")
+GIT_BOT_NAME=$(jq -r '.git_identity.name // ""' "$CONFIG_PATH")
+GIT_BOT_EMAIL=$(jq -r '.git_identity.email // ""' "$CONFIG_PATH")
+[ -n "$GIT_BOT_NAME" ]  && export GIT_AUTHOR_NAME="$GIT_BOT_NAME"  GIT_COMMITTER_NAME="$GIT_BOT_NAME"
+[ -n "$GIT_BOT_EMAIL" ] && export GIT_AUTHOR_EMAIL="$GIT_BOT_EMAIL" GIT_COMMITTER_EMAIL="$GIT_BOT_EMAIL"
 
 RUN_DATE=$(date +%Y-%m-%d)
 RUN_MANIFEST="docs/super-board/runs/${RUN_DATE}-${CONFIG_SLUG}.md"
 INFLIGHT_DIR=".claude/super-board/inflight"
-mkdir -p "docs/super-board/runs" .worktrees "$INFLIGHT_DIR"
+WORKER_LOG_DIR=".claude/super-board/worker-logs"
+RATE_LIMIT_PAUSE_FILE=".claude/super-board/rate-limit-pause.json"
+mkdir -p "docs/super-board/runs" .worktrees "$INFLIGHT_DIR" "$WORKER_LOG_DIR"
 
 # ───────────────────────────── helpers ─────────────────────────────
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$RUN_MANIFEST"; }
@@ -160,7 +166,8 @@ dispatch_lane() {
     review) prompt="Run super-review on issue #${issue} for super-board run. Read .claude/skills/super-board/references/run.md → Reviewer lifecycle. Config: ${CONFIG_PATH}." ;;
     *) log "unknown lane: $lane"; return 1 ;;
   esac
-  nohup claude -p "$prompt" >/dev/null 2>&1 &
+  nohup claude -p "$prompt" --output-format stream-json --verbose \
+    > "$WORKER_LOG_DIR/issue-${issue}.jsonl" 2>&1 &
   pid=$!
   # v1.3.0+ lock format: bash-assignment style so `super-board stop` can source it
   # to recover lane + dispatch time. issue_locked()/reap_finished_locks() still work
@@ -243,6 +250,119 @@ reap_finished_locks() {
   done
 }
 
+# ─────────────────────── Claude Pro rate-limit guards ───────────────────────
+# Workers run with --output-format stream-json --verbose, so every API call
+# emits a rate_limit_event line to their JSONL log. We read those events to
+# detect allowed_warning (≈90% of the 5-hour quota) and pause proactively.
+
+RATE_LIMIT_STATUS="allowed"
+RATE_LIMIT_RESETS_AT=0
+RATE_LIMIT_UTILIZATION="0"
+
+ts_to_human() {
+  # Convert Unix timestamp to a human-readable string. Cross-platform fallback chain.
+  python3 -c "import datetime; print(datetime.datetime.fromtimestamp($1).strftime('%Y-%m-%d %H:%M:%S'))" 2>/dev/null \
+    || python  -c "import datetime; print(datetime.datetime.fromtimestamp($1).strftime('%Y-%m-%d %H:%M:%S'))" 2>/dev/null \
+    || date -d "@$1" '+%Y-%m-%d %H:%M:%S' 2>/dev/null \
+    || echo "unix:$1"
+}
+
+reap_worker_logs() {
+  # Remove JSONL logs for issues that are no longer in-flight (worker finished or crashed).
+  local log issue
+  for log in "$WORKER_LOG_DIR"/issue-*.jsonl; do
+    [ -f "$log" ] || continue
+    issue=$(basename "$log" .jsonl | sed 's/^issue-//')
+    issue_locked "$issue" || rm -f "$log"
+  done
+}
+
+check_worker_rate_limit() {
+  # Scan active worker JSONL logs for the most recent rate_limit_event.
+  # Sets RATE_LIMIT_STATUS / RATE_LIMIT_RESETS_AT / RATE_LIMIT_UTILIZATION.
+  # Returns 1 if allowed_warning or rejected was found; 0 if all clear.
+  local log event s u r
+  for log in "$WORKER_LOG_DIR"/issue-*.jsonl; do
+    [ -f "$log" ] || continue
+    event=$(jq -c 'select(.type == "rate_limit_event")' "$log" 2>/dev/null | tail -1)
+    [ -z "$event" ] && continue
+    s=$(echo "$event" | jq -r '.rate_limit_info.status // "allowed"')
+    u=$(echo "$event" | jq -r '.rate_limit_info.utilization // 0')
+    r=$(echo "$event" | jq -r '.rate_limit_info.resetsAt // 0')
+    if [ "$s" = "allowed_warning" ] || [ "$s" = "rejected" ]; then
+      RATE_LIMIT_STATUS="$s"
+      RATE_LIMIT_RESETS_AT="$r"
+      RATE_LIMIT_UTILIZATION="$u"
+      return 1
+    fi
+  done
+  return 0
+}
+
+pause_for_rate_limit() {
+  # Graceful pause when the Claude Pro 5-hour quota is near exhaustion.
+  # Does NOT call super-board-stop.sh — that script would kill the dispatcher
+  # process itself before the schedule-resume agent can be spawned.
+  local pct resets_human lock issue
+
+  pct=$(echo "$RATE_LIMIT_UTILIZATION" | awk '{printf "%.0f", $1 * 100}')
+  resets_human=$(ts_to_human "$RATE_LIMIT_RESETS_AT")
+
+  log "⏸ Claude Pro 5-hour limit ${RATE_LIMIT_STATUS} (${pct}% used) — pausing run; resume scheduled for ${resets_human}"
+
+  # Write signal file so the orchestrator knows the run was paused (not crashed).
+  jq -n \
+    --arg     status       "$RATE_LIMIT_STATUS" \
+    --argjson resetsAt     "$RATE_LIMIT_RESETS_AT" \
+    --arg     resetsHuman  "$resets_human" \
+    --arg     utilization  "$RATE_LIMIT_UTILIZATION" \
+    --arg     configSlug   "$CONFIG_SLUG" \
+    --argjson detectedAt   "$(date +%s)" \
+    '{status:$status, resetsAt:$resetsAt, resetsHuman:$resetsHuman,
+      utilization:$utilization, configSlug:$configSlug, detectedAt:$detectedAt}' \
+    > "$RATE_LIMIT_PAUSE_FILE"
+  log "signal file written → $RATE_LIMIT_PAUSE_FILE"
+
+  # Per-worker cleanup: post pause comment, release assignee mutex, kill PID.
+  for lock in "$INFLIGHT_DIR"/*; do
+    [ -f "$lock" ] || continue
+    issue=$(basename "$lock")
+    read_lock "$issue"
+    log "  stopping worker #${issue} (lane=${LANE:-unknown} pid=${PID:-empty})"
+    if [ -n "$BOT_LOGIN" ]; then
+      gh issue comment "$issue" --body "⏸ super-board · rate-limit pause
+
+The 5-hour Claude Pro usage limit reached **${pct}%** (status: \`${RATE_LIMIT_STATUS}\`).
+The runner paused automatically and a scheduled task will restart it at **${resets_human}**.
+
+No manual action needed.
+**Resume manually if needed:** \`super-board run ${CONFIG_SLUG}\`" >/dev/null 2>&1 || true
+      gh issue edit "$issue" --remove-assignee "$BOT_LOGIN" >/dev/null 2>&1 || true
+    fi
+    if [ -n "${PID:-}" ]; then
+      kill -TERM "$PID" 2>/dev/null || true
+      sleep 1
+      kill -KILL "$PID" 2>/dev/null || true
+    fi
+    rm -f "$lock"
+  done
+
+  # Sweep any orphan claude workers not covered by lock files.
+  pkill -f 'claude -p .*super-board' 2>/dev/null || true
+
+  # Spawn a minimal claude -p session to create the scheduled resume task.
+  # Uses the /schedule skill — very low quota cost (just creates one task entry).
+  local resume_prompt cwd
+  cwd="$(pwd)"
+  resume_prompt="super-board runner for '${CONFIG_SLUG}' paused: Claude Pro 5-hour limit at ${pct}% (${RATE_LIMIT_STATUS}). Use /schedule to create a one-time task that runs 'super-board run ${CONFIG_SLUG}' in '${cwd}' at ${resets_human} (Unix timestamp ${RATE_LIMIT_RESETS_AT}). Output one confirmation line only."
+  nohup claude -p "$resume_prompt" \
+    > ".claude/super-board/schedule-resume.log" 2>&1 &
+  log "schedule-resume agent spawned (pid=$!) → .claude/super-board/schedule-resume.log"
+
+  log "dispatcher exiting cleanly — scheduled resume at ${resets_human}"
+  exit 0
+}
+
 # ───────────────────────────── preconditions ─────────────────────────────
 log "super-board run started — config=${CONFIG_SLUG} variant=${VARIANT} base=${BASE_BRANCH} tick=${TICK_SECONDS}s max_workers=${MAX_WORKERS}"
 
@@ -277,8 +397,9 @@ if [ -d .worktrees ]; then
   done
 fi
 
-# Reap any leftover stale locks from a previous crashed run.
+# Reap any leftover stale locks and worker logs from a previous crashed run.
 reap_finished_locks
+reap_worker_logs
 
 # ───────────────────────────── main loop ─────────────────────────────
 gh_rate_guard
@@ -292,7 +413,8 @@ QA_PID=""; QA_ISSUE=""
 REVIEW_PID=""; REVIEW_ISSUE=""
 
 while true; do
-  reap_finished_locks  # cheap local sweep; runs every tick
+  reap_finished_locks   # cheap local sweep; runs every tick
+  reap_worker_logs      # remove JSONL logs for finished workers
 
   # ── Zombie sweep against the LAST cached project state (no extra API).
   #    Catches workers whose card already moved out of the lane's source column
@@ -314,6 +436,10 @@ while true; do
   # ── Cheap-tick path: workers at cap → skip GraphQL fetch entirely.
   #    The board can't change in a way that helps us until a lane frees up.
   if [ "$ACTIVE_WORKERS" -ge "$MAX_WORKERS" ]; then
+    # Still check rate-limit events from worker logs (pure filesystem, no API).
+    if ! check_worker_rate_limit; then
+      pause_for_rate_limit
+    fi
     log "tick — cap reached (${ACTIVE_WORKERS}/${MAX_WORKERS} busy) — skipping GraphQL fetch, sleeping ${TICK_SECONDS}s"
     sleep "$TICK_SECONDS"
     continue
@@ -333,6 +459,11 @@ while true; do
   [ "$BUILD_IDLE" -eq 1 ] || ACTIVE_WORKERS=$((ACTIVE_WORKERS + 1))
   [ "$QA_IDLE" -eq 1 ] || ACTIVE_WORKERS=$((ACTIVE_WORKERS + 1))
   [ "$REVIEW_IDLE" -eq 1 ] || ACTIVE_WORKERS=$((ACTIVE_WORKERS + 1))
+
+  # ── Rate-limit guard: pause if any worker reported allowed_warning / rejected.
+  if ! check_worker_rate_limit; then
+    pause_for_rate_limit
+  fi
 
   READY=$(column_count "Ready")
   BUILDING=0
@@ -414,4 +545,5 @@ while true; do
   sleep "$TICK_SECONDS"
 done
 
+reap_worker_logs
 log "super-board run finished. manifest: $RUN_MANIFEST"

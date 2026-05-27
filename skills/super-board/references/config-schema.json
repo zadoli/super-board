@@ -84,6 +84,16 @@
   // to disable.
   "block_rate_alert_pct": 30,
 
+  // Git commit author/committer identity for worker-created commits.
+  // When set, workers inherit GIT_AUTHOR_* / GIT_COMMITTER_* env vars so
+  // every commit in every worktree appears under the bot account.
+  // Set GITHUB_TOKEN to the bot's PAT before running so `gh` API calls
+  // (issue assignee, comments, PRs) also go through the bot account.
+  "git_identity": {
+    "name": "Super Board Bot",
+    "email": "superboard-bot@users.noreply.github.com"
+  },
+
   "notifications": {
     // Auto-detected during onboard; can be overridden.
     "channel": "telegram",
