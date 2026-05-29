@@ -20,7 +20,7 @@ if [ ! -d "$TARGET/.claude" ]; then
   echo "creating $TARGET/.claude (didn't exist)"
 fi
 
-mkdir -p "$TARGET/.claude/skills" "$TARGET/.claude/bin"
+mkdir -p "$TARGET/.claude/skills" "$TARGET/.claude/scripts"
 
 echo "→ installing skills into $TARGET/.claude/skills/"
 for skill in super-board super-build super-qa super-review; do
@@ -32,12 +32,14 @@ for skill in super-board super-build super-qa super-review; do
   fi
 done
 
-echo "→ installing dispatcher scripts into $TARGET/.claude/bin/"
-for script in super-board-run.sh super-board-gh-guard.sh super-board-status.py; do
+echo "→ installing dispatcher scripts into $TARGET/.claude/scripts/"
+for script in super-board-run.sh super-board-gh-guard.sh super-board-status.py super-board-stop.sh; do
   if [ -f "$REPO_ROOT/scripts/$script" ]; then
-    cp "$REPO_ROOT/scripts/$script" "$TARGET/.claude/bin/"
-    chmod +x "$TARGET/.claude/bin/$script"
+    cp "$REPO_ROOT/scripts/$script" "$TARGET/.claude/scripts/"
+    chmod +x "$TARGET/.claude/scripts/$script"
     echo "    ✓ $script"
+  else
+    echo "    ✗ missing $script in repo — skipping" >&2
   fi
 done
 

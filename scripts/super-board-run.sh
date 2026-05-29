@@ -166,7 +166,7 @@ dispatch_lane() {
     review) prompt="Run super-review on issue #${issue} for super-board run. Read .claude/skills/super-board/references/run.md → Reviewer lifecycle. Config: ${CONFIG_PATH}." ;;
     *) log "unknown lane: $lane"; return 1 ;;
   esac
-  nohup claude -p "$prompt" --output-format stream-json --verbose \
+  nohup claude -p "$prompt" --output-format stream-json --verbose --dangerously-skip-permissions \
     > "$WORKER_LOG_DIR/issue-${issue}.jsonl" 2>&1 &
   pid=$!
   # v1.3.0+ lock format: bash-assignment style so `super-board stop` can source it
@@ -254,6 +254,9 @@ reap_finished_locks() {
 # Workers run with --output-format stream-json --verbose, so every API call
 # emits a rate_limit_event line to their JSONL log. We read those events to
 # detect allowed_warning (≈90% of the 5-hour quota) and pause proactively.
+# We also pause proactively at 85% utilization — before Claude emits
+# allowed_warning — so the shutdown sequence and schedule-resume spawn
+# still have enough quota to complete.
 
 RATE_LIMIT_STATUS="allowed"
 RATE_LIMIT_RESETS_AT=0
@@ -280,7 +283,7 @@ reap_worker_logs() {
 check_worker_rate_limit() {
   # Scan active worker JSONL logs for the most recent rate_limit_event.
   # Sets RATE_LIMIT_STATUS / RATE_LIMIT_RESETS_AT / RATE_LIMIT_UTILIZATION.
-  # Returns 1 if allowed_warning or rejected was found; 0 if all clear.
+  # Returns 1 if utilization >= 0.85, allowed_warning, or rejected; 0 if clear.
   local log event s u r
   for log in "$WORKER_LOG_DIR"/issue-*.jsonl; do
     [ -f "$log" ] || continue
@@ -294,6 +297,17 @@ check_worker_rate_limit() {
       RATE_LIMIT_RESETS_AT="$r"
       RATE_LIMIT_UTILIZATION="$u"
       return 1
+    fi
+    if awk "BEGIN{exit !($u >= 0.85)}"; then
+      RATE_LIMIT_STATUS="allowed_warning"
+      RATE_LIMIT_RESETS_AT="$r"
+      RATE_LIMIT_UTILIZATION="$u"
+      return 1
+    fi
+    # Track highest utilization seen across clear logs for status display.
+    if awk "BEGIN{exit !($u > $RATE_LIMIT_UTILIZATION)}"; then
+      RATE_LIMIT_UTILIZATION="$u"
+      RATE_LIMIT_RESETS_AT="$r"
     fi
   done
   return 0

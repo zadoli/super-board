@@ -129,7 +129,13 @@ mode:   <auto-merge|human-approves>        truth gate: <off|non-trivial (≥N)|a
    <one line per event — see §G>
 
 ▎Health
-   last tick: <time>    run started: <time>    workers: <a>/<m>    worktrees cleaned: <n>
+   last tick: <time>    run started: <time>    rate: <pct>%[ ⚠]    workers: <a>/<m>    worktrees cleaned: <n>
+```
+
+`rate: <pct>%` is omitted when no `rate_limit_event` has been seen yet in the current run. The `⚠` suffix appears when the Claude API status is `allowed_warning` or `rejected`. When the run is **paused** due to rate-limit exhaustion, the entire `▎Health` line is replaced with:
+
+```
+   ⏸ PAUSED — rate limit <pct>% (<status>)    resumes: <YYYY-MM-DD HH:MM:SS>
 ```
 
 ### Sample render (today's live NSAdashboard board)
@@ -178,7 +184,7 @@ mode:   auto-merge                 truth gate: non-trivial (≥70)
    T-22m   🔨 dispatch  #29 → Builder  attempt 1/3
 
 ▎Health
-   last tick: 93s ago    run started: 67m ago    workers: 2/3    worktrees cleaned: 5
+   last tick: 93s ago    run started: 67m ago    rate: 61%    workers: 2/3    worktrees cleaned: 5
 ```
 
 ---

@@ -261,6 +261,32 @@ def box_line(body: str) -> str:
     return f"│ {vpad(body, 76)} │"
 
 
+def read_rate_limit_from_logs(worker_log_dir: Path) -> dict[str, Any] | None:
+    """Find the highest-utilization rate_limit_event across active worker JSONL logs."""
+    best: dict[str, Any] | None = None
+    for log in worker_log_dir.glob("issue-*.jsonl"):
+        try:
+            lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("type") == "rate_limit_event":
+                info = ev.get("rate_limit_info") or {}
+                u = float(info.get("utilization") or 0)
+                if best is None or u > float(best.get("utilization", 0)):
+                    best = {
+                        "utilization": u,
+                        "status": info.get("status", "allowed"),
+                        "resetsAt": info.get("resetsAt", 0),
+                    }
+                break
+    return best
+
+
 def rebuild_count(item: dict[str, Any] | None) -> int:
     """Read `loop:rebuild-N` from labels; 0 if absent."""
     if not item:
@@ -400,8 +426,8 @@ MAX_ITEM_PAGES = 20
 
 
 def paginate_items(
-    fetch: Callable[[str | None], dict[str, Any]],
-    max_pages: int = MAX_ITEM_PAGES,
+        fetch: Callable[[str | None], dict[str, Any]],
+        max_pages: int = MAX_ITEM_PAGES,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Walk `fetch(after) → graphql_payload` until pagination is exhausted.
 
@@ -414,10 +440,10 @@ def paginate_items(
     for _ in range(max_pages):
         payload = fetch(after)
         items_section = (
-            ((payload.get("data") or {})
-                .get("repositoryOwner") or {})
-                .get("projectV2") or {}
-        ).get("items") or {}
+                                ((payload.get("data") or {})
+                                 .get("repositoryOwner") or {})
+                                .get("projectV2") or {}
+                        ).get("items") or {}
         all_nodes.extend(items_section.get("nodes") or [])
         page_info = items_section.get("pageInfo") or {}
         if not page_info.get("hasNextPage"):
@@ -529,6 +555,25 @@ def main() -> int:
     start_hms = state["start_hms"]
     exited = state["exited"]
     reaped_count = state["reaped_count"]
+    run_active = bool(last_tick) and not exited
+
+    # ── rate limit state ──
+    # Read from pause file (written by dispatcher when it pauses) and/or
+    # live worker JSONL logs (present only while a run is active).
+    rate_pause: dict[str, Any] | None = None
+    rate_live: dict[str, Any] | None = None
+    pause_file = Path(".claude/super-board/rate-limit-pause.json")
+    worker_log_dir = Path(".claude/super-board/worker-logs")
+    if pause_file.is_file():
+        try:
+            pd = json.loads(pause_file.read_text())
+            # Only show if detected within the last 6 hours (one full 5h window + buffer).
+            if now_epoch - int(pd.get("detectedAt", 0)) < 21600:
+                rate_pause = pd
+        except Exception:
+            pass
+    if run_active:
+        rate_live = read_rate_limit_from_logs(worker_log_dir)
 
     # ── tiny closures over items / inflight / now_epoch ──
     def item_by_number(n: int) -> dict[str, Any] | None:
@@ -580,9 +625,9 @@ def main() -> int:
     tt = cfg.get("truth_threshold", 70)
     gate_label = {"off": "off", "always": "always"}.get(tg, f"non-trivial (≥{tt})")
     bot_login = (
-        cfg.get("notifications", {}).get("bot_identity")
-        or cfg.get("claim", {}).get("assignee_login")
-        or "?"
+            cfg.get("notifications", {}).get("bot_identity")
+            or cfg.get("claim", {}).get("assignee_login")
+            or "?"
     )
     max_workers = cfg.get("max_workers", 3)
 
@@ -663,7 +708,6 @@ def main() -> int:
     # ── workers ──
     print()
     active = len(inflight)
-    run_active = bool(last_tick) and not exited
 
     if not run_active and active == 0:
         print(f"▎Workers  (claim: {bot_login})")
@@ -737,10 +781,22 @@ def main() -> int:
     # ── health ──
     print()
     print("▎Health")
-    if run_active:
+    if rate_pause and not run_active:
+        pct = int(float(rate_pause.get("utilization", 0)) * 100)
+        resets_human = rate_pause.get("resetsHuman", "?")
+        rl_status = rate_pause.get("status", "?")
+        print(f"   ⏸ PAUSED — rate limit {pct}% ({rl_status})    resumes: {resets_human}")
+    elif run_active:
+        rate_str = ""
+        if rate_live:
+            pct = int(float(rate_live.get("utilization", 0)) * 100)
+            rl_status = rate_live.get("status", "allowed")
+            rate_str = f"    rate: {pct}%"
+            if rl_status != "allowed":
+                rate_str += " ⚠"
         print(
             f"   last tick: {delta_ago(last_tick)}    run started: {delta_ago(start_hms)}"
-            f"    workers: {active}/{max_workers}    worktrees cleaned: {reaped_count}"
+            f"{rate_str}    workers: {active}/{max_workers}    worktrees cleaned: {reaped_count}"
         )
     elif exited and start_hms:
         print(

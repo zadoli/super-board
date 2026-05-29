@@ -1,5 +1,34 @@
 # Release notes
 
+## v1.4.1-oli — 2026-05-29
+
+### Claude Pro rate-limit aware runner pause/resume
+
+- The dispatcher now reads worker `rate_limit_event` entries from stream-json worker logs and can pause the run before the Claude Pro 5-hour window is exhausted.
+- When the quota limit is near, super-board writes `.claude/super-board/rate-limit-pause.json`, comments on in-flight issues, releases assignee locks, stops active workers, and schedules an automatic resume after the reset time.
+- The pause guard also runs on the cheap-tick path, so rate-limit handling still works when all worker slots are occupied.
+
+### Worker and git identity improvements
+
+- Worker processes now write verbose JSONL logs under `.claude/super-board/worker-logs/`.
+- Configs can define `git_identity.name` and `git_identity.email`, which are exported as Git author/committer identity for worker-created commits.
+- Worker startup now includes `--dangerously-skip-permissions` in the current staged changes.
+
+### Status visibility
+
+- `super-board status` can show live Claude usage percentage from worker logs.
+- Paused runs now display a rate-limit pause state and planned resume time in the Health section.
+
+### Installation updates
+
+- `install.sh` now installs dispatcher scripts into `.claude/scripts/` instead of `.claude/bin/`.
+- The installer now includes `super-board-stop.sh` and reports missing scripts instead of silently skipping them.
+
+### Documentation
+
+- Added design spec and implementation plan for a global `super-board-install` skill with `install`, `update`, and `status` verbs.
+- Updated runner/config/status documentation for rate-limit pause behavior, worker logs, git identity, and the current install layout.
+
 ## v1.4.0 — 2026-05-27
 
 ### Pure-Python `super-board status` renderer (~50× faster)
