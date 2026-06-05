@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # super-board-run.sh — headless autonomous runner.
-# Spawned as `nohup scripts/super-board-run.sh <config-slug> &`.
+# Spawned as `nohup bash <path-to-this-script> <config-slug> &`.
+# Safe to invoke from any CWD — the script anchors itself to the .git project root.
 # Pure shell while-loop. Dispatches `claude -p` workers per lane.
 # Holds NO Claude session state — re-reads GitHub on every tick.
 #
@@ -17,6 +18,22 @@
 #      pile up unprocessed. Uses the project-items cache so it costs zero extra API calls per tick.
 
 set -euo pipefail
+
+# ─────────────────── project root anchor (platform-independent) ───────────────
+# Resolves the script's real location so all subsequent relative paths (.claude/
+# super-board/configs/, .worktrees/, etc.) are correct regardless of the caller's
+# CWD, shell environment (PowerShell, WSL, Git Bash), or install location
+# (.claude/bin/ on installed projects vs scripts/ in the dev repo).
+SCRIPT_REAL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
+PROJECT_ROOT="$(dirname "$SCRIPT_REAL")"
+while [ "$PROJECT_ROOT" != "/" ] && [ ! -d "$PROJECT_ROOT/.git" ]; do
+  PROJECT_ROOT="$(dirname "$PROJECT_ROOT")"
+done
+if [ ! -d "$PROJECT_ROOT/.git" ]; then
+  echo "error: cannot find project root (.git not found above $(dirname "$SCRIPT_REAL"))" >&2
+  exit 1
+fi
+cd "$PROJECT_ROOT"
 
 # ───────────────────────────── args + paths ─────────────────────────────
 CONFIG_SLUG="${1:-}"
@@ -364,11 +381,33 @@ No manual action needed.
   # Sweep any orphan claude workers not covered by lock files.
   pkill -f 'claude -p .*super-board' 2>/dev/null || true
 
-  # Spawn a minimal claude -p session to create the scheduled resume task.
-  # Uses the /schedule skill — very low quota cost (just creates one task entry).
-  local resume_prompt cwd
-  cwd="$(pwd)"
-  resume_prompt="super-board runner for '${CONFIG_SLUG}' paused: Claude Pro 5-hour limit at ${pct}% (${RATE_LIMIT_STATUS}). Use /schedule to create a one-time task that runs 'super-board run ${CONFIG_SLUG}' in '${cwd}' at ${resets_human} (Unix timestamp ${RATE_LIMIT_RESETS_AT}). Output one confirmation line only."
+  # ── Primary resume: local sleep-and-restart ──────────────────────────────
+  # Reliable as long as the machine stays on. No API dependency.
+  # Uses SCRIPT_REAL (set at startup) — the actual path of this running script,
+  # not a hardcoded .claude/scripts/ subdirectory that may not exist.
+  local sleep_secs cwd
+  cwd="$(pwd)"   # already PROJECT_ROOT thanks to the startup anchor
+  sleep_secs=$(( RATE_LIMIT_RESETS_AT - $(date +%s) + 90 ))
+  [ "$sleep_secs" -lt 60 ] && sleep_secs=60
+  nohup bash -c "sleep ${sleep_secs} && cd '${cwd}' && exec bash '${SCRIPT_REAL}' '${CONFIG_SLUG}' >> '${cwd}/.claude/super-board/worker-logs/dispatcher.log' 2>&1" \
+    > ".claude/super-board/sleep-resume.log" 2>&1 &
+  log "sleep-resume spawned (pid=$!, wakes in ${sleep_secs}s) → .claude/super-board/sleep-resume.log"
+
+  # ── Fallback resume: remote scheduled agent via RemoteTrigger API ─────────
+  # Reads schedule_resume.environment_id from the config. If present, passes it
+  # directly in the prompt so the agent can call RemoteTrigger without needing
+  # the /schedule skill to supply the environment_id.
+  local resume_prompt env_id resets_rfc3339 repo_url uuid
+  env_id=$(jq -r '.schedule_resume.environment_id // empty' "$CONFIG_PATH" 2>/dev/null || true)
+
+  if [ -n "$env_id" ]; then
+    resets_rfc3339=$(python3 -c "import datetime; print(datetime.datetime.utcfromtimestamp(${RATE_LIMIT_RESETS_AT}+90).strftime('%Y-%m-%dT%H:%M:%SZ'))" 2>/dev/null || true)
+    repo_url=$(git remote get-url origin 2>/dev/null | sed 's/\.git$//' || true)
+    uuid=$(python3 -c "import uuid; print(uuid.uuid4())" 2>/dev/null || echo "00000000-0000-0000-0000-$(date +%s | tail -c 13)")
+    resume_prompt="Call the RemoteTrigger tool with action='create' to schedule a one-time remote agent that resumes the super-board run. Use these exact values — name: 'super-board-resume-${CONFIG_SLUG}', run_once_at: '${resets_rfc3339}', environment_id: '${env_id}', git repo url: '${repo_url}', uuid: '${uuid}', agent prompt: 'cd ${cwd} && nohup bash ${SCRIPT_REAL} ${CONFIG_SLUG} >> ${cwd}/.claude/super-board/worker-logs/dispatcher.log 2>&1 &'. Output one line confirming the routine ID."
+  else
+    resume_prompt="super-board runner for '${CONFIG_SLUG}' paused: Claude Pro 5-hour limit at ${pct}% (${RATE_LIMIT_STATUS}). Use /schedule to create a one-time task that runs 'super-board run ${CONFIG_SLUG}' in '${cwd}' at ${resets_human} (Unix timestamp ${RATE_LIMIT_RESETS_AT}). Output one confirmation line only."
+  fi
   nohup claude -p "$resume_prompt" \
     > ".claude/super-board/schedule-resume.log" 2>&1 &
   log "schedule-resume agent spawned (pid=$!) → .claude/super-board/schedule-resume.log"

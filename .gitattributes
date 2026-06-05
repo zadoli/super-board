@@ -1,0 +1,7 @@
+# Force LF line endings for shell scripts — prevents CRLF corruption when
+# edited on Windows, which would cause `\r: command not found` in bash/WSL.
+*.sh    text eol=lf
+*.bash  text eol=lf
+
+# Everything else: auto-detect, normalize to LF in repo
+*       text=auto eol=lf

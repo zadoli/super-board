@@ -105,5 +105,14 @@
     // installed on the repo) or the user's own GitHub login (solo projects).
     // Pick during step 2 based on what `gh auth status` returned.
     "bot_identity": "auto"
+  },
+
+  // Optional: Claude Code remote environment for the rate-limit resume agent.
+  // When set, the dispatcher passes the environment_id directly to the
+  // schedule-resume agent so it can call RemoteTrigger without needing the
+  // /schedule skill to supply it. Find the ID at claude.ai/code/environments.
+  // The local sleep-and-restart runs regardless of whether this is set.
+  "schedule_resume": {
+    "environment_id": ""
   }
 }

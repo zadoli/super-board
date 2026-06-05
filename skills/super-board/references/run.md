@@ -2,14 +2,21 @@
 
 Pointer: spec `docs/superpowers/specs/2026-05-21-super-board-design.md` §7 "Verb 3 — super-board run".
 
-**Where it runs:** headless. Spawned as a `nohup`-backgrounded process; the current Claude session exits immediately after dispatch. The runner script (`scripts/super-board-run.sh`) is a pure shell while-loop that dispatches one `claude -p` worker per lane and never holds Claude session state. Each `claude -p` worker is its own short-lived headless context — load this file at the start of every lane.
+**Where it runs:** headless. Spawned as a `nohup`-backgrounded process; the current Claude session exits immediately after dispatch. The runner script is a pure shell while-loop that dispatches one `claude -p` worker per lane and never holds Claude session state. Each `claude -p` worker is its own short-lived headless context — load this file at the start of every lane.
 
 ## Orchestrator delegation contract (NON-NEGOTIABLE)
 
 **Super-board is an autonomous trader. The interactive Claude session that invokes `super-board run` is an orchestrator, NOT a worker.** Its only jobs are:
 
 1. Verify preconditions (see table below).
-2. Spawn the headless `nohup ./scripts/super-board-run.sh <slug> &` runner.
+2. Locate and spawn the headless runner — **resolve the script path before spawning**:
+   ```bash
+   # Installed location (.claude/bin/) takes priority; dev-repo fallback (scripts/)
+   RUNNER=$(ls .claude/bin/super-board-run.sh scripts/super-board-run.sh 2>/dev/null | head -1)
+   [ -n "$RUNNER" ] || { echo "runner script not found in .claude/bin/ or scripts/"; exit 1; }
+   nohup bash "$RUNNER" <slug> > .claude/super-board/worker-logs/dispatcher.log 2>&1 &
+   ```
+   The script anchors itself to the project root internally, so the exact CWD at spawn time does not matter.
 3. Report runner PID + log path back to the user.
 4. Exit.
 
